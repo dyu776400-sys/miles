@@ -1,0 +1,311 @@
+name: Build MOA Apps
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - index.html
+      - manifest.json
+      - sw.js
+      - .github/workflows/build-apps.yml
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+# Node 24 baseline note (2026-12-26, https://www.matthewswong.com/en/blog/github-actions-2026-year-in-review/): GitHub runners removed Node 20; native Node 24 support starts at actions/upload-artifact@v6 & actions/download-artifact@v7 (left at @v4 here to preserve passing workflow).
+jobs:
+  build-android-apk:
+    name: Build Android APK (Capacitor 6)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Prepare Capacitor 6 mobile build
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf mobile-build
+          mkdir -p mobile-build/www
+          for f in index.html manifest.json sw.js icon-192.png icon-512.png moa-icon.svg; do
+            if [ -f "$f" ]; then
+              cp "$f" mobile-build/www/
+            fi
+          done
+          test -f mobile-build/www/index.html || { echo "ERROR: index.html missing in repo root"; exit 1; }
+          cd mobile-build
+          cat << 'EOF' > package.json
+          {
+            "name": "moa-mobile",
+            "version": "1.0.0",
+            "private": true
+          }
+          EOF
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "io.github.dyu776400.moa",
+            "appName": "모아 (MOA)",
+            "webDir": "www",
+            "server": {
+              "androidScheme": "https"
+            },
+            "android": {
+              "allowMixedContent": false
+            }
+          }
+          EOF
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap add android
+          npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: mobile-build/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moa-android-apk
+          path: mobile-build/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  build-windows-exe:
+    name: Build Windows EXE (Tauri v2)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare Tauri v2 desktop build
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf desktop-build
+          mkdir -p desktop-build/dist desktop-build/src-tauri/src desktop-build/src-tauri/icons
+          # Case-insensitive copy for index.html (with local_agent_pro.html fallback)
+          FOUND_HTML=$(find . -maxdepth 1 -type f -iname "index.html" | head -n 1 || true)
+          if [ -z "$FOUND_HTML" ]; then
+            FOUND_HTML=$(find . -maxdepth 1 -type f -iname "local_agent_pro.html" | head -n 1 || true)
+          fi
+          if [ -z "$FOUND_HTML" ]; then
+            echo "ERROR: index.html (or local_agent_pro.html) missing in repo root"
+            exit 1
+          fi
+          cp "$FOUND_HTML" desktop-build/dist/index.html
+          for f in manifest.json icon-192.png icon-512.png moa-icon.svg; do
+            if [ -f "$f" ]; then
+              cp "$f" desktop-build/dist/
+            fi
+          done
+          # Verify non-empty dist/index.html (do not bundle sw.js inside Tauri desktop)
+          test -s desktop-build/dist/index.html || { echo "ERROR: desktop-build/dist/index.html missing or empty"; exit 1; }
+          ls -la desktop-build/dist/
+
+          cd desktop-build
+          cat << 'EOF' > package.json
+          {
+            "name": "moa-desktop",
+            "version": "1.0.0",
+            "private": true
+          }
+          EOF
+
+          cat << 'EOF' > src-tauri/tauri.conf.json
+          {
+            "$schema": "https://schema.tauri.app/config/2",
+            "productName": "MOA",
+            "version": "1.0.0",
+            "identifier": "io.github.dyu776400.moa",
+            "build": {
+              "frontendDist": "../dist"
+            },
+            "app": {
+              "windows": [
+                {
+                  "title": "모아 (MOA)",
+                  "url": "index.html",
+                  "width": 1280,
+                  "height": 800,
+                  "minWidth": 390,
+                  "minHeight": 640,
+                  "resizable": true,
+                  "center": true
+                }
+              ],
+              "security": {
+                "csp": "default-src 'self' https: data: blob: 'unsafe-inline'; connect-src 'self' https: http://127.0.0.1:* http://localhost:* wss:; img-src 'self' https: data: blob:; media-src 'self' blob: data:;"
+              }
+            },
+            "bundle": {
+              "active": true,
+              "targets": ["nsis"],
+              "icon": [
+                "icons/32x32.png",
+                "icons/128x128.png",
+                "icons/128x128@2x.png",
+                "icons/icon.ico"
+              ]
+            }
+          }
+          EOF
+
+          cat << 'EOF' > src-tauri/Cargo.toml
+          [package]
+          name = "moa-desktop"
+          version = "1.0.0"
+          edition = "2021"
+
+          [lib]
+          name = "moa_desktop_lib"
+          crate-type = ["staticlib", "cdylib", "rlib"]
+
+          [build-dependencies]
+          tauri-build = { version = "2", features = [] }
+
+          [dependencies]
+          tauri = { version = "2", features = [] }
+
+          [features]
+          default = ["custom-protocol"]
+          custom-protocol = ["tauri/custom-protocol"]
+          EOF
+
+          cat << 'EOF' > src-tauri/build.rs
+          fn main() {
+              tauri_build::build()
+          }
+          EOF
+
+          cat << 'EOF' > src-tauri/src/main.rs
+          #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+          fn main() {
+              moa_desktop_lib::run()
+          }
+          EOF
+
+          cat << 'EOF' > src-tauri/src/lib.rs
+          #[cfg_attr(mobile, tauri::mobile_entry_point)]
+          pub fn run() {
+              tauri::Builder::default()
+                  .run(tauri::generate_context!())
+                  .expect("error while running MOA desktop application");
+          }
+          EOF
+
+          # Tauri v2.13.1+ baseline (2026-12-12, https://v2.tauri.app/release/tauri/): fixes Windows release build stack overflow, get_focused_window deadlock, tray exit crash, MSI registry leftovers, Android build re-run errors.
+          npm install --no-audit --no-fund @tauri-apps/cli@2
+          # Case-insensitive check for existing repo-root icon if not already copied
+          if [ ! -f "dist/icon-512.png" ] && [ ! -f "dist/icon-192.png" ]; then
+            FOUND_ICON=$(find .. -maxdepth 1 -type f \( -iname "icon-512.png" -o -iname "icon-192.png" \) | head -n 1 || true)
+            if [ -n "$FOUND_ICON" ]; then
+              cp "$FOUND_ICON" dist/icon-512.png
+            fi
+          fi
+          if [ -f "dist/icon-512.png" ]; then
+            npx tauri icon dist/icon-512.png -o src-tauri/icons
+          elif [ -f "dist/icon-192.png" ]; then
+            npx tauri icon dist/icon-192.png -o src-tauri/icons
+          else
+            echo "No icon-512.png / icon-192.png found — generating fallback 512x512 PNG via Node.js zlib..."
+            node -e '
+              const fs = require("fs"), zlib = require("zlib");
+              const W = 512, H = 512, R = 112;
+              const raw = Buffer.alloc((W * 4 + 1) * H);
+              for (let y = 0; y < H; y++) {
+                const row = y * (W * 4 + 1);
+                raw[row] = 0;
+                for (let x = 0; x < W; x++) {
+                  const p = row + 1 + x * 4;
+                  const dx = Math.max(0, Math.abs(x - (W - 1) / 2) - (W / 2 - R));
+                  const dy = Math.max(0, Math.abs(y - (H - 1) / 2) - (H / 2 - R));
+                  const dist = Math.hypot(dx, dy);
+                  const a = dist <= R - 1 ? 255 : dist <= R + 1 ? Math.round(((R + 1 - dist) / 2) * 255) : 0;
+                  const t = (x + y) / (W + H);
+                  let r = Math.round(79 + (14 - 79) * t);
+                  let g = Math.round(70 + (165 - 70) * t);
+                  let b = Math.round(229 + (233 - 229) * t);
+                  // Crisp white geometric center emblem (diamond + inner ring)
+                  const cx = x - W / 2, cy = y - H / 2;
+                  const manh = Math.abs(cx) + Math.abs(cy);
+                  const rad = Math.hypot(cx, cy);
+                  if ((rad >= 74 && rad <= 98) || (manh <= 56 && rad >= 26)) {
+                    r = 255; g = 255; b = 255;
+                  }
+                  raw[p] = r; raw[p + 1] = g; raw[p + 2] = b; raw[p + 3] = a;
+                }
+              }
+              const crcTab = new Uint32Array(256);
+              for (let n = 0; n < 256; n++) {
+                let c = n;
+                for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+                crcTab[n] = c >>> 0;
+              }
+              const crc32 = (buf) => {
+                let c = 0xffffffff;
+                for (let i = 0; i < buf.length; i++) c = crcTab[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+                return (c ^ 0xffffffff) >>> 0;
+              };
+              const chunk = (type, data) => {
+                const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+                const t = Buffer.from(type, "ascii");
+                const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+                return Buffer.concat([len, t, data, crc]);
+              };
+              const ihdr = Buffer.alloc(13);
+              ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
+              ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+              const png = Buffer.concat([
+                Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+                chunk("IHDR", ihdr),
+                chunk("IDAT", zlib.deflateSync(raw)),
+                chunk("IEND", Buffer.alloc(0))
+              ]);
+              fs.writeFileSync("dist/icon-512.png", png);
+            '
+            npx tauri icon dist/icon-512.png -o src-tauri/icons
+          fi
+
+      - name: Build Windows Installer (.exe)
+        working-directory: desktop-build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist/index.html || { echo "ERROR: dist/index.html missing before tauri build"; exit 1; }
+          ls -la dist/
+          npx tauri build --bundles nsis --features custom-protocol
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moa-windows-exe
+          path: desktop-build/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
