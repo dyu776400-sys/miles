@@ -1,1 +1,32 @@
+name: Miles Routine Cron
 
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+jobs:
+  run-routines:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger moa-routines and Supabase keep-alive
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          MOA_ROUTINE_SECRET: ${{ secrets.MOA_ROUTINE_SECRET }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "SUPABASE_URL or SUPABASE_ANON_KEY secret is missing."
+            exit 1
+          fi
+          curl -sS -o /dev/null -w "keep-alive: %{http_code}\n" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            "$SUPABASE_URL/rest/v1/"
+          if [ -n "$MOA_ROUTINE_SECRET" ]; then
+            curl -sS -o /dev/null -w "moa-routines: %{http_code}\n" \
+              -X POST "$SUPABASE_URL/functions/v1/moa-routines" \
+              -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+              -H "x-moa-secret: $MOA_ROUTINE_SECRET" \
+              -H "Content-Type: application/json" \
+              -d '{"source":"github-actions"}'
+          fi
